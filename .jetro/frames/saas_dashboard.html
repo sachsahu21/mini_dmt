@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>FlowSync — Dashboard</title>
+<script src="https://cdn.plot.ly/plotly-2.26.0.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: #0f1117;
+    color: #e2e8f0;
+    min-height: 100vh;
+    padding: 20px;
+  }
+
+  /* ── Top bar ── */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 24px;
+  }
+  .logo {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .logo-icon {
+    width: 34px; height: 34px;
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    border-radius: 8px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 18px;
+  }
+  .logo-name { font-size: 18px; font-weight: 700; letter-spacing: -0.5px; }
+  .logo-badge {
+    font-size: 10px; background: #6366f1; color: #fff;
+    padding: 2px 6px; border-radius: 4px; margin-left: 6px;
+    font-weight: 600; vertical-align: middle;
+  }
+  .topbar-right { display: flex; align-items: center; gap: 12px; }
+  .avatar {
+    width: 32px; height: 32px; border-radius: 50%;
+    background: linear-gradient(135deg, #f59e0b, #ef4444);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 12px; font-weight: 700;
+  }
+  .notif-btn {
+    position: relative; cursor: pointer;
+    background: #1e2130; border: 1px solid #2d3148;
+    border-radius: 8px; padding: 6px 10px; font-size: 16px;
+  }
+  .notif-dot {
+    position: absolute; top: 4px; right: 4px;
+    width: 7px; height: 7px; background: #f87171; border-radius: 50%;
+  }
+
+  /* ── KPI cards ── */
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+  .kpi {
+    background: #1a1d2e;
+    border: 1px solid #2d3148;
+    border-radius: 14px;
+    padding: 18px 20px;
+    position: relative;
+    overflow: hidden;
+  }
+  .kpi::before {
+    content: '';
+    position: absolute; top: 0; left: 0; right: 0; height: 3px;
+    border-radius: 14px 14px 0 0;
+  }
+  .kpi.purple::before { background: linear-gradient(90deg, #6366f1, #8b5cf6); }
+  .kpi.green::before  { background: linear-gradient(90deg, #10b981, #34d399); }
+  .kpi.amber::before  { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+  .kpi.red::before    { background: linear-gradient(90deg, #ef4444, #f87171); }
+
+  .kpi-label { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 8px; }
+  .kpi-value { font-size: 26px; font-weight: 700; letter-spacing: -1px; }
+  .kpi-sub { font-size: 12px; margin-top: 6px; }
+  .up   { color: #34d399; }
+  .down { color: #f87171; }
+  .kpi-icon {
+    position: absolute; right: 16px; top: 50%; transform: translateY(-50%);
+    font-size: 28px; opacity: 0.18;
+  }
+
+  /* ── Main grid ── */
+  .main-grid {
+    display: grid;
+    grid-template-columns: 2fr 1fr;
+    gap: 14px;
+    margin-bottom: 14px;
+  }
+
+  .card {
+    background: #1a1d2e;
+    border: 1px solid #2d3148;
+    border-radius: 14px;
+    padding: 20px;
+  }
+  .card-title {
+    font-size: 13px; font-weight: 600; color: #cbd5e1;
+    margin-bottom: 14px;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .card-title span { color: #64748b; font-size: 11px; font-weight: 400; }
+
+  #revenueChart, #conversionChart { width: 100%; height: 200px; }
+
+  /* ── Bottom grid ── */
+  .bottom-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 14px;
+  }
+
+  /* Activity feed */
+  .feed-item {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 10px 0; border-bottom: 1px solid #1e2130;
+  }
+  .feed-item:last-child { border-bottom: none; }
+  .feed-dot {
+    width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0;
+  }
+  .feed-text { font-size: 12px; color: #94a3b8; line-height: 1.5; }
+  .feed-text strong { color: #e2e8f0; }
+  .feed-time { font-size: 10px; color: #4b5563; margin-top: 2px; }
+
+  /* Top channels table */
+  .ch-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 0; border-bottom: 1px solid #1e2130;
+  }
+  .ch-row:last-child { border-bottom: none; }
+  .ch-icon { font-size: 16px; width: 20px; text-align: center; }
+  .ch-name { font-size: 12px; flex: 1; }
+  .ch-bar-wrap { width: 80px; height: 5px; background: #2d3148; border-radius: 3px; overflow: hidden; }
+  .ch-bar { height: 100%; border-radius: 3px; }
+  .ch-pct { font-size: 11px; color: #94a3b8; width: 32px; text-align: right; }
+
+  /* Team table */
+  .team-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 0; border-bottom: 1px solid #1e2130;
+  }
+  .team-row:last-child { border-bottom: none; }
+  .team-av {
+    width: 28px; height: 28px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; flex-shrink: 0;
+  }
+  .team-info { flex: 1; }
+  .team-name { font-size: 12px; font-weight: 600; }
+  .team-role { font-size: 10px; color: #64748b; }
+  .team-deals {
+    font-size: 12px; color: #6366f1; font-weight: 600;
+  }
+  .status-pill {
+    font-size: 10px; padding: 2px 8px; border-radius: 20px; font-weight: 600;
+  }
+  .status-pill.green { background: #052e16; color: #4ade80; }
+  .status-pill.amber { background: #451a03; color: #fbbf24; }
+</style>
+</head>
+<body>
+
+<!-- Top bar -->
+<div class="topbar">
+  <div class="logo">
+    <div class="logo-icon">⚡</div>
+    <span class="logo-name">FlowSync <span class="logo-badge">PRO</span></span>
+  </div>
+  <div class="topbar-right">
+    <div class="notif-btn">🔔<div class="notif-dot"></div></div>
+    <div style="font-size:12px;color:#64748b;">Jun 2026</div>
+    <div class="avatar">RG</div>
+  </div>
+</div>
+
+<!-- KPI row -->
+<div class="kpi-row">
+  <div class="kpi purple">
+    <div class="kpi-label">MRR</div>
+    <div class="kpi-value">$84,210</div>
+    <div class="kpi-sub up">▲ 12.4% vs last month</div>
+    <div class="kpi-icon">💰</div>
+  </div>
+  <div class="kpi green">
+    <div class="kpi-label">Active Users</div>
+    <div class="kpi-value">3,847</div>
+    <div class="kpi-sub up">▲ 8.1% vs last month</div>
+    <div class="kpi-icon">👥</div>
+  </div>
+  <div class="kpi amber">
+    <div class="kpi-label">Churn Rate</div>
+    <div class="kpi-value">2.3%</div>
+    <div class="kpi-sub down">▼ 0.4pp improvement</div>
+    <div class="kpi-icon">📉</div>
+  </div>
+  <div class="kpi red">
+    <div class="kpi-label">Open Tickets</div>
+    <div class="kpi-value">47</div>
+    <div class="kpi-sub down">▲ 5 new today</div>
+    <div class="kpi-icon">🎫</div>
+  </div>
+</div>
+
+<!-- Main charts -->
+<div class="main-grid">
+  <div class="card">
+    <div class="card-title">Revenue Trend — Last 6 Months <span>Monthly</span></div>
+    <div id="revenueChart"></div>
+  </div>
+  <div class="card">
+    <div class="card-title">Conversion Funnel <span>This Quarter</span></div>
+    <div id="conversionChart"></div>
+  </div>
+</div>
+
+<!-- Bottom grid -->
+<div class="bottom-grid">
+
+  <!-- Activity -->
+  <div class="card">
+    <div class="card-title">Recent Activity</div>
+    <div class="feed-item">
+      <div class="feed-dot" style="background:#6366f1"></div>
+      <div>
+        <div class="feed-text"><strong>Acme Corp</strong> upgraded to Enterprise plan</div>
+        <div class="feed-time">2 min ago</div>
+      </div>
+    </div>
+    <div class="feed-item">
+      <div class="feed-dot" style="background:#10b981"></div>
+      <div>
+        <div class="feed-text"><strong>Sarah K.</strong> closed deal — $4,200/yr</div>
+        <div class="feed-time">18 min ago</div>
+      </div>
+    </div>
+    <div class="feed-item">
+      <div class="feed-dot" style="background:#f59e0b"></div>
+      <div>
+        <div class="feed-text"><strong>Trial expiry</strong> — Globex Inc. (Day 13)</div>
+        <div class="feed-time">1 hr ago</div>
+      </div>
+    </div>
+    <div class="feed-item">
+      <div class="feed-dot" style="background:#ef4444"></div>
+      <div>
+        <div class="feed-text"><strong>Churn alert</strong> — Initech downgraded</div>
+        <div class="feed-time">3 hr ago</div>
+      </div>
+    </div>
+    <div class="feed-item">
+      <div class="feed-dot" style="background:#6366f1"></div>
+      <div>
+        <div class="feed-text"><strong>142 new signups</strong> from ProductHunt launch</div>
+        <div class="feed-time">Yesterday</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Top Channels -->
+  <div class="card">
+    <div class="card-title">Top Acquisition Channels</div>
+    <div class="ch-row">
+      <div class="ch-icon">🔍</div>
+      <div class="ch-name">Organic Search</div>
+      <div class="ch-bar-wrap"><div class="ch-bar" style="width:78%;background:#6366f1"></div></div>
+      <div class="ch-pct">78%</div>
+    </div>
+    <div class="ch-row">
+      <div class="ch-icon">📨</div>
+      <div class="ch-name">Email Campaigns</div>
+      <div class="ch-bar-wrap"><div class="ch-bar" style="width:55%;background:#8b5cf6"></div></div>
+      <div class="ch-pct">55%</div>
+    </div>
+    <div class="ch-row">
+      <div class="ch-icon">🐦</div>
+      <div class="ch-name">Social / X</div>
+      <div class="ch-bar-wrap"><div class="ch-bar" style="width:38%;background:#06b6d4"></div></div>
+      <div class="ch-pct">38%</div>
+    </div>
+    <div class="ch-row">
+      <div class="ch-icon">🤝</div>
+      <div class="ch-name">Referrals</div>
+      <div class="ch-bar-wrap"><div class="ch-bar" style="width:30%;background:#10b981"></div></div>
+      <div class="ch-pct">30%</div>
+    </div>
+    <div class="ch-row">
+      <div class="ch-icon">🎯</div>
+      <div class="ch-name">Paid Ads</div>
+      <div class="ch-bar-wrap"><div class="ch-bar" style="width:22%;background:#f59e0b"></div></div>
+      <div class="ch-pct">22%</div>
+    </div>
+  </div>
+
+  <!-- Team -->
+  <div class="card">
+    <div class="card-title">Top Reps — This Month</div>
+    <div class="team-row">
+      <div class="team-av" style="background:#312e81">SK</div>
+      <div class="team-info">
+        <div class="team-name">Sarah Kim</div>
+        <div class="team-role">Account Executive</div>
+      </div>
+      <div class="team-deals">14 deals</div>
+      <div class="status-pill green">On Track</div>
+    </div>
+    <div class="team-row">
+      <div class="team-av" style="background:#164e63">MR</div>
+      <div class="team-info">
+        <div class="team-name">Marcus Reid</div>
+        <div class="team-role">Sr. AE</div>
+      </div>
+      <div class="team-deals">11 deals</div>
+      <div class="status-pill green">On Track</div>
+    </div>
+    <div class="team-row">
+      <div class="team-av" style="background:#3b0764">PN</div>
+      <div class="team-info">
+        <div class="team-name">Priya Nair</div>
+        <div class="team-role">Account Executive</div>
+      </div>
+      <div class="team-deals">9 deals</div>
+      <div class="status-pill amber">At Risk</div>
+    </div>
+    <div class="team-row">
+      <div class="team-av" style="background:#1c1917">AL</div>
+      <div class="team-info">
+        <div class="team-name">Alex Lowe</div>
+        <div class="team-role">SDR</div>
+      </div>
+      <div class="team-deals">6 deals</div>
+      <div class="status-pill green">On Track</div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+// Revenue chart
+Plotly.newPlot('revenueChart', [
+  {
+    x: ['Jan','Feb','Mar','Apr','May','Jun'],
+    y: [58000, 63000, 69500, 74200, 79800, 84210],
+    type: 'scatter', mode: 'lines+markers', name: 'MRR',
+    line: { color: '#6366f1', width: 2.5, shape: 'spline' },
+    marker: { color: '#6366f1', size: 5 },
+    fill: 'tozeroy',
+    fillcolor: 'rgba(99,102,241,0.08)'
+  },
+  {
+    x: ['Jan','Feb','Mar','Apr','May','Jun'],
+    y: [52000, 54000, 55000, 57000, 60000, 63000],
+    type: 'scatter', mode: 'lines', name: 'Target',
+    line: { color: '#475569', width: 1.5, dash: 'dot' }
+  }
+], {
+  paper_bgcolor: 'transparent', plot_bgcolor: 'transparent',
+  margin: { t: 4, b: 30, l: 48, r: 10 },
+  font: { color: '#94a3b8', size: 10, family: '-apple-system,sans-serif' },
+  xaxis: { gridcolor: '#1e2130', tickfont: { size: 10 } },
+  yaxis: {
+    gridcolor: '#1e2130', tickfont: { size: 10 },
+    tickprefix: '$', tickformat: '~s'
+  },
+  legend: { x: 0.01, y: 0.99, bgcolor: 'transparent', font: { size: 10 } },
+  showlegend: true
+}, { responsive: true, displayModeBar: false });
+
+// Funnel chart
+Plotly.newPlot('conversionChart', [{
+  type: 'funnel',
+  y: ['Visitors','Signups','Activated','Converted','Renewed'],
+  x: [12400, 3100, 1820, 640, 510],
+  textinfo: 'value+percent initial',
+  textfont: { color: '#e2e8f0', size: 11 },
+  marker: {
+    color: ['#6366f1','#7c3aed','#8b5cf6','#10b981','#34d399'],
+    line: { width: 0 }
+  },
+  connector: { line: { color: '#2d3148', width: 1 } }
+}], {
+  paper_bgcolor: 'transparent', plot_bgcolor: 'transparent',
+  margin: { t: 4, b: 4, l: 70, r: 30 },
+  font: { color: '#94a3b8', size: 10, family: '-apple-system,sans-serif' },
+  funnelmode: 'stack'
+}, { responsive: true, displayModeBar: false });
+</script>
+
+</body>
+</html>

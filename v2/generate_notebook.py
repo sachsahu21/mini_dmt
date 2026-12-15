@@ -7,6 +7,7 @@ import json, os
 OUT = os.path.join(os.path.dirname(__file__), "trust_catalog_profiler.ipynb")
 
 def code_cell(src):
+    
     lines  = src.strip("\n").split("\n")
     source = [l + "\n" for l in lines[:-1]] + [lines[-1]]
     return {"cell_type": "code", "execution_count": None,
@@ -26,7 +27,8 @@ cells.append(md_cell(
 "**Run order:** Cell 1 (config) → Cell 2 (imports) → Cell 3 (S3 utils) "
 "→ Cell 4 (manifest) → Cell 5 (file registry) → Cell 6 (yearmonth stats) "
 "→ Cell 7 (col stats) → Cell 8 (anomaly checks) "
-"→ Cell 9 (Phase 1 loop) → Cell 10 (Phase 2 aggregate) → Cell 11 (CSV export)"
+"→ Cell 9 (cleanup) → Cell 10 (Phase 1 loop) → Cell 11 (Phase 2 aggregate) "
+"→ Cell 12 (CSV export)"
 ))
 
 
@@ -82,9 +84,22 @@ from pyspark.sql import functions as F
 spark = (SparkSession.builder
          .appName("TrustCatalogProfiler_v2")
          .config("spark.sql.parquet.compression.codec", "snappy")
-         .config("spark.sql.shuffle.partitions", "200")
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
+# Must be set after session creation in most Spark environments.
+# Ensures each dataset's date_symbols format is parsed consistently across
+# Spark versions and silences PARSE_DATETIME_BY_NEW_PARSER warnings.
+spark.conf.set("spark.sql.legacy.timeParserPolicy", "LEGACY")
+
+# Scale shuffle partitions to the cluster: 4× executors, floored at 200.
+# Hard-coding 200 is wasteful on small clusters and a bottleneck on large ones.
+try:
+    _n_exec = int(spark.conf.get("spark.executor.instances", "4"))
+except Exception:
+    _n_exec = 4
+_shuffle_parts = max(200, 4 * _n_exec)
+spark.conf.set("spark.sql.shuffle.partitions", str(_shuffle_parts))
+print(f"shuffle.partitions set to {_shuffle_parts} ({_n_exec} executor(s) × 4)")
 
 s3_client = boto3.client("s3")
 print(f"Spark {spark.version} ready.")
@@ -112,7 +127,9 @@ def s3_folder_scan(s3_prefix):
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             k = obj["Key"]
-            if k.endswith("/"):
+            fname = k.split("/")[-1]
+            # skip directory markers and Hadoop/Spark metadata files (_SUCCESS, _committed, etc.)
+            if k.endswith("/") or fname.startswith("_") or fname.startswith("."):
                 continue
             files.append({
                 "s3_path":       f"s3://{bucket}/{k}",
@@ -133,14 +150,17 @@ def check_checkpoint(ref_code, shi_category):
 def write_checkpoint(ref_code, shi_category):
     bucket, base_key = parse_s3_uri(CHECKPOINT_PATH)
     key = f"{base_key}/{ref_code}|{shi_category}"
-    s3_client.put_object(Bucket=bucket, Key=key, Body=b"")
+    s3_client.put_object(Bucket=bucket, Key=key, Body=b"", ServerSideEncryption="AES256")
 
 def write_parquet_to_s3(pdf, s3_path):
     bucket, key = parse_s3_uri(s3_path)
     buf = io.BytesIO()
     pdf.to_parquet(buf, index=False, engine="pyarrow")
     buf.seek(0)
-    s3_client.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
+    s3_client.put_object(
+        Bucket=bucket, Key=key, Body=buf.getvalue(),
+        ServerSideEncryption="AES256",
+    )
 
 def read_all_parquets_from_s3(s3_prefix):
     files = s3_folder_scan(s3_prefix)
@@ -180,11 +200,42 @@ def python_to_java_date_fmt(py_fmt):
         java_fmt = java_fmt.replace(py, java)
     return java_fmt
 
+_REQUIRED_MANIFEST_COLS = {"s3_path"}   # ref_code / dc_code resolved below
+
 def load_manifest():
     bucket, key = parse_s3_uri(MANIFEST_S3)
     obj = s3_client.get_object(Bucket=bucket, Key=key)
     raw = pd.read_csv(io.BytesIO(obj["Body"].read()))
     raw.columns = [c.strip().lower().replace(" ", "_") for c in raw.columns]
+
+    # ── Schema validation ─────────────────────────────────────────────────────
+    missing_required = _REQUIRED_MANIFEST_COLS - set(raw.columns)
+    if missing_required:
+        raise ValueError(
+            f"Manifest is missing required column(s): {sorted(missing_required)}. "
+            f"Columns found: {sorted(raw.columns.tolist())}"
+        )
+    has_ref = "ref_code" in raw.columns or "dc_code" in raw.columns
+    if not has_ref:
+        raise ValueError(
+            "Manifest must have a 'ref_code' (or 'dc_code') column. "
+            f"Columns found: {sorted(raw.columns.tolist())}"
+        )
+
+    # ── Drop rows that would produce unusable jobs ────────────────────────────
+    empty_path = raw["s3_path"].isna() | (raw["s3_path"].astype(str).str.strip() == "")
+    if empty_path.any():
+        print(f"[WARN] Skipping {int(empty_path.sum())} manifest row(s) with empty s3_path")
+        raw = raw[~empty_path].reset_index(drop=True)
+
+    ref_col = "ref_code" if "ref_code" in raw.columns else "dc_code"
+    empty_ref = raw[ref_col].isna() | (raw[ref_col].astype(str).str.strip().isin(["", "nan"]))
+    if empty_ref.any():
+        print(f"[WARN] Skipping {int(empty_ref.sum())} manifest row(s) with empty {ref_col}")
+        raw = raw[~empty_ref].reset_index(drop=True)
+
+    if raw.empty:
+        raise ValueError("Manifest contains no valid rows after filtering empty ref_code/s3_path.")
 
     def g(row, *cols):
         for c in cols:
@@ -203,10 +254,15 @@ def load_manifest():
             jobs.append({
                 "ref_code":       g(row, "ref_code", "dc_code") or "",
                 "shi_category":   g(row, "shi_category") or "",
+                "table_name":     g(row, "table_name", "table") or "",
+                "category":        g(row, "minidc_category", "miniDC_category", "category") or "",
+                "sub_category":    g(row, "l2_category", "L2_category", "sub_category") or "",
                 "s3_path":        path,
                 "columns":        col_list,
                 "date_col":       g(row, "date_col", "date_column"),
-                "date_format":    g(row, "date_format"),
+                # date_symbols is the canonical column name in master_file_manifest;
+                # also accept date_format / date_fmt as aliases for older manifests
+                "date_format":    g(row, "date_symbols", "date_format", "date_fmt", "dateformat"),
                 "nric_col":       g(row, "nric_col", "nric_column"),
                 "diag_col":       g(row, "diag_col", "diagnosis_col"),
                 "file_extension": (g(row, "file_extension") or "parquet").lower(),
@@ -233,82 +289,107 @@ print("Manifest utilities loaded.")
 cells.append(code_cell(CELL4))
 
 # ── CELL 5 : File Registry ────────────────────────────────────────────────────
-CELL5 = (
-    "# ===========================================================================\n"
-    "# FILE REGISTRY\n"
-    "# ===========================================================================\n"
-    "\n"
-    "RE_HIVE       = re.compile(r'([^/=]+)=([^/]+)')\n"
-    r"RE_UNDERSCORE = re.compile(r'^([a-zA-Z_]+)_(\d{6,8})$')"
-    "\n"
-    "\n"
-    "def _extract_partition(s3_path):\n"
-    "    parts = s3_path.split('/')\n"
-    "    for part in parts:\n"
-    "        m = RE_HIVE.match(part)\n"
-    "        if m:\n"
-    "            return m.group(1), m.group(2)\n"
-    "    for candidate in (parts[-1].rsplit('.', 1)[0], parts[-2] if len(parts) >= 2 else ''):\n"
-    "        m = RE_UNDERSCORE.match(candidate)\n"
-    "        if m:\n"
-    "            return m.group(1), m.group(2)\n"
-    "    return '', ''\n"
-    "\n"
-    "def compute_file_registry(job):\n"
-    "    ref_code     = job['ref_code']\n"
-    "    shi_category = job['shi_category']\n"
-    "    s3_prefix    = job['s3_path']\n"
-    "\n"
-    "    boto_files = s3_folder_scan(s3_prefix)\n"
-    "    if not boto_files:\n"
-    "        print(f'  [WARN] No files at {s3_prefix}')\n"
-    "        return pd.DataFrame()\n"
-    "\n"
-    "    total_size = sum(f['size_bytes'] for f in boto_files)\n"
-    "    boto_df    = pd.DataFrame(boto_files)\n"
-    "    boto_df['file_name'] = boto_df['s3_path'].apply(lambda x: x.split('/')[-1])\n"
-    "\n"
-    "    if job['file_extension'] == 'csv':\n"
-    "        sdf = (spark.read.option('header', 'true')\n"
-    "               .option('inferSchema', 'true').csv(s3_prefix))\n"
-    "    else:\n"
-    "        sdf = spark.read.parquet(s3_prefix)\n"
-    "\n"
-    "    row_counts = (sdf\n"
-    "                  .withColumn('_path', F.input_file_name())\n"
-    "                  .groupBy('_path')\n"
-    "                  .agg(F.count('*').alias('row_count'))\n"
-    "                  .toPandas()\n"
-    "                  .rename(columns={'_path': 's3_path'}))\n"
-    "\n"
-    "    merged = boto_df.merge(row_counts, on='s3_path', how='left')\n"
-    "    merged['row_count'] = merged['row_count'].fillna(0).astype(int)\n"
-    "\n"
-    "    parts = merged['s3_path'].apply(\n"
-    "        lambda p: pd.Series(_extract_partition(p),\n"
-    "                            index=['partition_key', 'partition_value']))\n"
-    "    merged = pd.concat([merged, parts], axis=1)\n"
-    "\n"
-    "    merged['size_pct_of_dir'] = (\n"
-    "        (merged['size_bytes'] / total_size * 100).round(2) if total_size > 0 else 0.0\n"
-    "    )\n"
-    "    merged.insert(0, 'ref_code',     ref_code)\n"
-    "    merged.insert(1, 'shi_category', shi_category)\n"
-    "\n"
-    "    return merged[[\n"
-    "        'ref_code', 'shi_category', 's3_path', 'file_name',\n"
-    "        'size_bytes', 'last_modified', 'partition_key', 'partition_value',\n"
-    "        'row_count', 'size_pct_of_dir',\n"
-    "    ]]\n"
-    "\n"
-    "print('File registry function loaded.')\n"
-)
+CELL5 = r"""
+# ===========================================================================
+# FILE REGISTRY
+# _SUCCESS and hidden files are already excluded by s3_folder_scan
+# ===========================================================================
+
+RE_HIVE       = re.compile(r'([^/=]+)=([^/]+)')
+RE_UNDERSCORE = re.compile(r'^([a-zA-Z_]+)_(\d{6,8})$')
+# Matches dt_datafile in either format:
+#   dt_datafile=20260101   (hive-style)
+#   dt_datafile_20260101   (underscore-style)
+RE_DT_HIVE  = re.compile(r'^dt_datafile=(\d{6,8})$',  re.IGNORECASE)
+RE_DT_UNDER = re.compile(r'^dt_datafile_(\d{6,8})$',  re.IGNORECASE)
+
+def _extract_partition(s3_path):
+    parts = s3_path.split('/')
+
+    # Priority 1: look for dt_datafile in any path segment (both formats)
+    for part in parts:
+        m = RE_DT_HIVE.match(part)
+        if m:
+            return 'dt_datafile', m.group(1)
+        m = RE_DT_UNDER.match(part)
+        if m:
+            return 'dt_datafile', m.group(1)
+
+    # Priority 2: generic hive-style  key=value
+    for part in parts:
+        m = RE_HIVE.match(part)
+        if m:
+            return m.group(1), m.group(2)
+
+    # Priority 3: underscore-style  name_YYYYMMDD in filename or parent dir
+    for candidate in (parts[-1].rsplit('.', 1)[0], parts[-2] if len(parts) >= 2 else ''):
+        m = RE_UNDERSCORE.match(candidate)
+        if m:
+            return m.group(1), m.group(2)
+
+    return '', ''
+
+def compute_file_registry(job):
+    ref_code     = job['ref_code']
+    shi_category = job['shi_category']
+    table_name   = job.get('table_name', '')
+    s3_prefix    = job['s3_path']
+
+    boto_files = s3_folder_scan(s3_prefix)
+    if not boto_files:
+        print(f'  [WARN] No files at {s3_prefix}')
+        return pd.DataFrame()
+
+    total_bytes = sum(f['size_bytes'] for f in boto_files)
+    boto_df     = pd.DataFrame(boto_files)
+    boto_df['file_name'] = boto_df['s3_path'].apply(lambda x: x.split('/')[-1])
+
+    if job['file_extension'] == 'csv':
+        sdf = (spark.read.option('header', 'true')
+               .option('inferSchema', 'true').csv(s3_prefix))
+    else:
+        sdf = spark.read.parquet(s3_prefix)
+
+    row_counts = (sdf
+                  .withColumn('_path', F.input_file_name())
+                  .groupBy('_path')
+                  .agg(F.count('*').alias('row_count'))
+                  .toPandas()
+                  .rename(columns={'_path': 's3_path'}))
+
+    merged = boto_df.merge(row_counts, on='s3_path', how='left')
+    merged['row_count'] = merged['row_count'].fillna(0).astype(int)
+
+    parts = merged['s3_path'].apply(
+        lambda p: pd.Series(_extract_partition(p),
+                            index=['partition_key', 'partition_value']))
+    merged = pd.concat([merged, parts], axis=1)
+
+    merged['size_MB']        = (merged['size_bytes'] / 1024 / 1024).round(2)
+    merged['size_pct_of_dir'] = (
+        (merged['size_bytes'] / total_bytes * 100).round(2) if total_bytes > 0 else 0.0
+    )
+    merged.insert(0, 'table_name',   table_name)
+    merged.insert(1, 'ref_code',     ref_code)
+    merged.insert(2, 'shi_category', shi_category)
+
+    return merged[[
+        'table_name', 'ref_code', 'shi_category', 's3_path', 'file_name',
+        'size_MB', 'last_modified', 'partition_key', 'partition_value',
+        'row_count', 'size_pct_of_dir',
+    ]]
+
+print('File registry function loaded.')
+"""
 cells.append(code_cell(CELL5))
 
 # ── CELL 6 : Yearmonth Stats ──────────────────────────────────────────────────
 CELL6 = r"""
 # ===========================================================================
 # YEARMONTH STATS
+# Includes date_col, date_format, and global date_min/date_max so the
+# dashboard can display the format used and show accurate date ranges
+# even when yearmonth parsing fails.
 # ===========================================================================
 
 NRIC_REGEX = r"^[A-Za-z0-9]{64}$"
@@ -316,6 +397,7 @@ NRIC_REGEX = r"^[A-Za-z0-9]{64}$"
 def compute_yearmonth_stats(job, df):
     ref_code     = job['ref_code']
     shi_category = job['shi_category']
+    table_name   = job.get('table_name', '')
     date_col     = job['date_col']
     date_fmt     = job['date_format']
     nric_col     = job['nric_col']
@@ -330,6 +412,11 @@ def compute_yearmonth_stats(job, df):
                           F.date_format(F.col('_parsed_date'), 'yyyyMM')))
         has_date = True
     else:
+        if date_col:
+            print(f"[WARN] date_col='{date_col}' not found in dataset schema — "
+                  f"yearmonth will be set to UNKNOWN. Available columns: {list(df.columns)[:20]}")
+        else:
+            print(f"[INFO] No date_col configured for ref_code='{ref_code}' — yearmonth set to UNKNOWN")
         df = (df.withColumn('_yearmonth',   F.lit('UNKNOWN'))
                 .withColumn('_parsed_date', F.lit(None).cast('date')))
         has_date = False
@@ -363,6 +450,9 @@ def compute_yearmonth_stats(job, df):
                 .withColumn('_nric_valid',   F.lit(0))
                 .withColumn('_nric_invalid', F.lit(0)))
 
+    # cache before multi-pass aggregation
+    df.cache()
+
     agg_df = (df
               .groupBy('_yearmonth')
               .agg(
@@ -378,8 +468,20 @@ def compute_yearmonth_stats(job, df):
               .toPandas())
     agg_df.rename(columns={'_yearmonth': 'yearmonth'}, inplace=True)
 
+    # global date range — computed from actual parsed dates, not yearmonth strings
+    # stored as yyyymmdd (no dashes) for consistency with yearmonth format
+    date_range_row = df.select(
+        F.min('_parsed_date').cast('string').alias('d_min'),
+        F.max('_parsed_date').cast('string').alias('d_max'),
+    ).collect()[0]
+
+    df.unpersist()
+
+    def _to_yyyymmdd(s):
+        return s.replace('-', '') if s else None
+
     valid_ym = sorted([ym for ym in agg_df['yearmonth'].tolist()
-                       if ym not in ('UNKNOWN', None, '')])
+                       if ym not in ('UNKNOWN', None, '') and str(ym) != 'nan'])
     gap_set = set()
     if len(valid_ym) >= 2:
         try:
@@ -395,13 +497,22 @@ def compute_yearmonth_stats(job, df):
             pass
 
     agg_df['is_date_gap'] = agg_df['yearmonth'].apply(lambda ym: ym in gap_set)
-    agg_df.insert(0, 'ref_code',     ref_code)
-    agg_df.insert(1, 'shi_category', shi_category)
+
+    # attach metadata columns — makes dashboard display and summary join easier
+    agg_df['date_col']    = date_col or ''
+    agg_df['date_format'] = date_fmt or ''
+    agg_df['date_min']    = _to_yyyymmdd(date_range_row['d_min'])
+    agg_df['date_max']    = _to_yyyymmdd(date_range_row['d_max'])
+
+    agg_df.insert(0, 'table_name',   table_name)
+    agg_df.insert(1, 'ref_code',     ref_code)
+    agg_df.insert(2, 'shi_category', shi_category)
 
     return agg_df[[
-        'ref_code', 'shi_category', 'yearmonth', 'total_rows',
+        'table_name', 'ref_code', 'shi_category', 'yearmonth', 'total_rows',
         'null_date_count', 'future_date_count', 'date_mismatch_count', 'is_date_gap',
         'nric_null_count', 'nric_valid_count', 'nric_invalid_count',
+        'date_col', 'date_format', 'date_min', 'date_max',
     ]]
 
 print('Yearmonth stats function loaded.')
@@ -411,15 +522,25 @@ cells.append(code_cell(CELL6))
 # ── CELL 7 : Column Stats ─────────────────────────────────────────────────────
 CELL7 = r"""
 # ===========================================================================
-# COLUMN STATS  (single-pass agg + cached top-5 per column)
+# COLUMN STATS
+# Two Spark jobs total regardless of column count:
+#   Job 1 — single agg pass for null/distinct/min/max across ALL columns
+#   Job 2 — one capped sample collect to pandas; top-5 computed locally
+# Previously: N+1 Spark jobs (N = number of columns).
 # ===========================================================================
+
+# Max rows to pull to the driver for top-5 sample computation.
+# Keeps memory bounded on wide/large tables; top-5 remains a best-effort estimate.
+_COL_STATS_SAMPLE_ROWS = 200_000
 
 def compute_col_stats(job, df):
     ref_code     = job['ref_code']
     shi_category = job['shi_category']
+    table_name   = job.get('table_name', '')
     col_names    = df.columns
     total_rows   = df.count()
 
+    # ── Job 1: single aggregation for null, distinct, min, max ───────────────
     agg_exprs = []
     for i, c in enumerate(col_names):
         safe = f'`{c}`'
@@ -430,8 +551,21 @@ def compute_col_stats(job, df):
             F.max(F.col(safe).cast('string')).alias(f'_mx_{i}'),
         ]
 
-    agg_row = df.agg(*agg_exprs).collect()[0]
     df.cache()
+    agg_row = df.agg(*agg_exprs).collect()[0]
+
+    # ── Job 2: one sample collect → top-5 per column computed in pandas ──────
+    if total_rows > 0:
+        sample_df = df.limit(_COL_STATS_SAMPLE_ROWS) if total_rows > _COL_STATS_SAMPLE_ROWS else df
+        sample_pdf = sample_df.select(
+            *[F.col(f'`{c}`').cast('string').alias(c) for c in col_names]
+        ).toPandas()
+        top5_map = {
+            c: sample_pdf[c].dropna().value_counts().head(5).index.tolist()
+            for c in col_names
+        }
+    else:
+        top5_map = {}
 
     rows = []
     for i, c in enumerate(col_names):
@@ -442,18 +576,11 @@ def compute_col_stats(job, df):
         null_pct       = round(null_count / total_rows * 100, 2) if total_rows > 0 else 0.0
         dtype          = str(df.schema[c].dataType)
 
-        top5 = (df
-                .select(F.col(f'`{c}`').cast('string').alias('v'))
-                .filter(F.col('v').isNotNull())
-                .groupBy('v')
-                .agg(F.count('*').alias('cnt'))
-                .orderBy(F.desc('cnt'))
-                .limit(5)
-                .toPandas()['v']
-                .tolist())
+        top5 = top5_map.get(c, [])
         top5 += [''] * (5 - len(top5))
 
         rows.append({
+            'table_name':     table_name,
             'ref_code':       ref_code,
             'shi_category':   shi_category,
             'col_name':       c,
@@ -487,18 +614,20 @@ CELL8 = r"""
 #            MEDIUM = degraded quality / investigate
 # ===========================================================================
 
-_ANOM_COLS = ['ref_code', 'shi_category', 'check_name',
+_ANOM_COLS = ['table_name', 'ref_code', 'shi_category', 'check_name',
               'severity', 'scope', 'dimension', 'detail']
 
 def compute_anomalies(job, fr_df, ym_df, cs_df, actual_cols):
     ref_code      = job['ref_code']
     shi_category  = job['shi_category']
+    table_name    = job.get('table_name', '')
     expected_cols = job['columns']
     nric_col      = job['nric_col']
     rows = []
 
     def flag(check_name, severity, scope, dimension, detail):
         rows.append({
+            'table_name':   table_name,
             'ref_code':     ref_code,
             'shi_category': shi_category,
             'check_name':   check_name,
@@ -527,14 +656,6 @@ def compute_anomalies(job, fr_df, ym_df, cs_df, actual_cols):
     if not ym_df.empty:
         total_all   = int(ym_df['total_rows'].sum())
         valid_ym_df = ym_df[ym_df['yearmonth'] != 'UNKNOWN']
-
-        # Stale data
-        if not valid_ym_df.empty:
-            latest  = valid_ym_df['yearmonth'].max()
-            cutoff  = (datetime.now() - timedelta(days=STALE_DAYS)).strftime('%Y%m')
-            if latest < cutoff:
-                flag('STALE_DATA', 'HIGH', 'dataset', 'date',
-                     f"latest yearmonth={latest}  cutoff={cutoff} ({STALE_DAYS}d)")
 
         # Future dates
         future_total = int(ym_df['future_date_count'].sum())
@@ -640,7 +761,7 @@ def list_all_checkpoints():
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             k = obj["Key"]
-            name = k[len(prefix):]          # strip prefix → "ref_code|shi_category"
+            name = k[len(prefix):]
             if "|" in name:
                 rc, shi = name.split("|", 1)
                 keys.append((rc.strip(), shi.strip()))
@@ -683,9 +804,10 @@ errors   = []
 for idx, job in enumerate(job_list):
     ref_code     = job['ref_code']
     shi_category = job['shi_category']
+    table_name   = job.get('table_name', ref_code)
     safe_key     = f"{ref_code}__{shi_category}"
 
-    print(f"\n[{idx+1}/{len(job_list)}] {ref_code} | {shi_category}")
+    print(f"\n[{idx+1}/{len(job_list)}] {ref_code} | {shi_category} | {table_name}")
 
     if check_checkpoint(ref_code, shi_category):
         print('  SKIP — checkpoint found.')
@@ -719,7 +841,7 @@ for idx, job in enumerate(job_list):
         n_med  = len(an_df[an_df['severity'] == 'MEDIUM']) if not an_df.empty else 0
         print(f"    {len(an_df)} anomalies: {n_high} HIGH / {n_med} MEDIUM")
 
-        # checkpoint LAST — only written when ALL artifacts succeed (including file_registry)
+        # checkpoint LAST — only written when ALL artifacts succeed
         write_checkpoint(ref_code, shi_category)
         print('  DONE.')
 
@@ -735,6 +857,30 @@ if errors:
     print('\nFailed:')
     for e in errors:
         print(f"  {e['key']}: {e['error']}")
+
+# ── Audit log — one JSON record per run, written to REPORT_PATH ──────────────
+import json as _json
+_audit = {
+    "run_date":            DAY,
+    "phase":               1,
+    "manifest_s3":         MANIFEST_S3,
+    "datasets_total":      len(job_list),
+    "datasets_errors":     len(errors),
+    "datasets_succeeded":  len(job_list) - len(errors),
+    "failed_keys":         [e["key"] for e in errors],
+}
+try:
+    _audit_bucket, _audit_base = parse_s3_uri(REPORT_PATH)
+    _audit_key = f"{_audit_base}/audit_phase1_{DAY}.json"
+    s3_client.put_object(
+        Bucket=_audit_bucket,
+        Key=_audit_key,
+        Body=_json.dumps(_audit, indent=2).encode(),
+        ServerSideEncryption="AES256",
+    )
+    print(f"Audit log written: s3://{_audit_bucket}/{_audit_key}")
+except Exception as _ae:
+    print(f"[WARN] Could not write audit log: {_ae}")
 """
 cells.append(code_cell(CELL10))
 
@@ -757,13 +903,13 @@ print(f'  anomalies       : {len(an_all)} rows')
 def build_summary(job_list, fr_all, ym_all, cs_all, an_all):
     rows = []
     for job in job_list:
-        rc  = job['ref_code']
-        shi = job['shi_category']
+        rc         = job['ref_code']
+        shi        = job['shi_category']
+        table_name = job.get('table_name', '')
 
         def sub(df):
             if df is None or df.empty:
                 return pd.DataFrame()
-            # strip whitespace to guard against manifest encoding differences
             rc_s  = str(rc).strip()
             shi_s = str(shi).strip()
             return df[
@@ -776,47 +922,68 @@ def build_summary(job_list, fr_all, ym_all, cs_all, an_all):
         cs = sub(cs_all)
         an = sub(an_all)
 
-        # exclude UNKNOWN / null yearmonths so date_min/max reflect real data dates
-        ym_dated = ym[ym['yearmonth'].notna() & (ym['yearmonth'] != 'UNKNOWN')] if not ym.empty else ym
+        # date_min / date_max — prefer new global columns from yearmonth_stats;
+        # fall back to max/min of yearmonth string (backward compat with old runs)
+        date_min = ''
+        date_max = ''
+        if not ym.empty:
+            if 'date_min' in ym.columns:
+                dm_vals = ym['date_min'].dropna()
+                date_min = str(dm_vals.iloc[0]) if not dm_vals.empty else ''
+            if 'date_max' in ym.columns:
+                dm_vals = ym['date_max'].dropna()
+                date_max = str(dm_vals.iloc[0]) if not dm_vals.empty else ''
+            # fallback: yearmonth string min/max
+            if not date_min or date_min == 'nan':
+                ym_dated = ym[ym['yearmonth'].notna() & (ym['yearmonth'] != 'UNKNOWN')]
+                date_min = ym_dated['yearmonth'].min() if not ym_dated.empty else ''
+            if not date_max or date_max == 'nan':
+                ym_dated = ym[ym['yearmonth'].notna() & (ym['yearmonth'] != 'UNKNOWN')]
+                date_max = ym_dated['yearmonth'].max() if not ym_dated.empty else ''
+
+        # date_format from yearmonth_stats metadata column (if available)
+        date_format_used = ''
+        if not ym.empty and 'date_format' in ym.columns:
+            df_vals = ym['date_format'].dropna()
+            date_format_used = str(df_vals.iloc[0]) if not df_vals.empty else ''
+        if not date_format_used:
+            date_format_used = job.get('date_format') or ''
 
         total_rows    = int(ym['total_rows'].sum())              if not ym.empty    else 0
         total_files   = len(fr)
-        total_size    = int(fr['size_bytes'].sum())              if not fr.empty    else 0
-        date_min      = ym_dated['yearmonth'].min()              if not ym_dated.empty else ''
-        date_max      = ym_dated['yearmonth'].max()              if not ym_dated.empty else ''
-        null_dates    = int(ym['null_date_count'].sum())    if not ym.empty else 0
-        future_dates  = int(ym['future_date_count'].sum())  if not ym.empty else 0
-        nric_valid    = int(ym['nric_valid_count'].sum())   if not ym.empty else 0
-        nric_invalid  = int(ym['nric_invalid_count'].sum()) if not ym.empty else 0
-        latest_upd    = fr['last_modified'].max()           if not fr.empty else ''
+        total_size    = round(float(fr['size_MB'].sum()), 2)    if not fr.empty    else 0.0
+        null_dates    = int(ym['null_date_count'].sum())         if not ym.empty    else 0
+        future_dates  = int(ym['future_date_count'].sum())       if not ym.empty    else 0
+        nric_valid    = int(ym['nric_valid_count'].sum())        if not ym.empty    else 0
+        nric_invalid  = int(ym['nric_invalid_count'].sum())      if not ym.empty    else 0
+        latest_upd    = fr['last_modified'].max()                if not fr.empty    else ''
 
-        # column health: how many columns have null_pct > threshold
         high_null_cols = int((cs['null_pct'] > COL_NULL_HIGH).sum())   if not cs.empty else 0
         med_null_cols  = int(((cs['null_pct'] > COL_NULL_MEDIUM) &
                                (cs['null_pct'] <= COL_NULL_HIGH)).sum()) if not cs.empty else 0
         col_count      = len(cs)
 
-        # anomaly KPIs
         n_high   = int((an['severity'] == 'HIGH').sum())   if not an.empty else 0
         n_medium = int((an['severity'] == 'MEDIUM').sum()) if not an.empty else 0
         n_total  = len(an)
-        # top anomaly types (comma-separated, max 3)
         top_checks = (', '.join(an['check_name'].value_counts().head(3).index.tolist())
                       if not an.empty else '')
-        # overall data health
         health = 'RED' if n_high > 0 else ('AMBER' if n_medium > 0 else 'GREEN')
 
         rows.append({
+            'table_name':          table_name,
             'ref_code':            rc,
             'shi_category':        shi,
+            'category':            job.get('category', ''),
+            'sub_category':        job.get('sub_category', ''),
             's3_path':             job['s3_path'],
             'file_extension':      job['file_extension'],
             'date_col':            job['date_col'] or '',
-            'date_format':         job['date_format'] or '',
+            'date_format':         date_format_used,
             'nric_col':            job['nric_col'] or '',
             'diag_col':            job['diag_col'] or '',
             'total_files':         total_files,
-            'total_size_bytes':    total_size,
+            'size_MB':             total_size,
             'total_rows':          total_rows,
             'col_count':           col_count,
             'date_min':            date_min,
@@ -842,11 +1009,73 @@ print(f'Summary: {len(summary_df)} datasets')
 health_counts = summary_df['data_health'].value_counts().to_dict() if not summary_df.empty else {}
 print(f"Health — GREEN:{health_counts.get('GREEN',0)}  AMBER:{health_counts.get('AMBER',0)}  RED:{health_counts.get('RED',0)}")
 
+# ── Pending Report — shows which datasets need to be re-run ─────────────────
+def build_pending(job_list, fr_all, ym_all, cs_all, an_all):
+    pending_rows = []
+    for job in job_list:
+        rc         = job['ref_code']
+        shi        = job['shi_category']
+        table_name = job.get('table_name', '')
+
+        def row_count(df):
+            if df is None or df.empty:
+                return 0
+            rc_s  = str(rc).strip()
+            shi_s = str(shi).strip()
+            return len(df[
+                (df['ref_code'].astype(str).str.strip()     == rc_s) &
+                (df['shi_category'].astype(str).str.strip() == shi_s)
+            ])
+
+        has_fr  = row_count(fr_all)  > 0
+        has_ym  = row_count(ym_all)  > 0
+        has_cs  = row_count(cs_all)  > 0
+        # anomalies: 0 rows is valid (no anomalies found), so treat as complete if fr/ym/cs exist
+        has_an  = has_fr and has_ym and has_cs
+        anom_ct = row_count(an_all)
+
+        missing = []
+        if not has_fr: missing.append('file_registry')
+        if not has_ym: missing.append('yearmonth_stats')
+        if not has_cs: missing.append('col_stats')
+
+        if not missing:
+            status = 'COMPLETE'
+            action = 'OK — all reports generated'
+        elif has_fr or has_ym or has_cs:
+            status = 'PARTIAL'
+            action = f'Re-run notebook — delete checkpoint for {rc}|{shi} first'
+        else:
+            status = 'NOT_RUN'
+            action = 'Run notebook Phase 1 for this dataset'
+
+        pending_rows.append({
+            'table_name':          table_name,
+            'ref_code':            rc,
+            'shi_category':        shi,
+            's3_path':             job['s3_path'],
+            'has_file_registry':   has_fr,
+            'has_yearmonth_stats': has_ym,
+            'has_col_stats':       has_cs,
+            'anomaly_count':       anom_ct,
+            'status':              status,
+            'missing_reports':     ', '.join(missing) if missing else '',
+            'action':              action,
+        })
+    return pd.DataFrame(pending_rows)
+
+pending_df = build_pending(job_list, fr_all, ym_all, cs_all, an_all)
+complete_ct  = (pending_df['status'] == 'COMPLETE').sum()  if not pending_df.empty else 0
+partial_ct   = (pending_df['status'] == 'PARTIAL').sum()   if not pending_df.empty else 0
+notrun_ct    = (pending_df['status'] == 'NOT_RUN').sum()   if not pending_df.empty else 0
+print(f"Pending — COMPLETE:{complete_ct}  PARTIAL:{partial_ct}  NOT_RUN:{notrun_ct}")
+
 for pdf, name in [(summary_df, 'summary'),
                   (fr_all,     'file_registry'),
                   (ym_all,     'yearmonth_stats'),
                   (cs_all,     'col_stats'),
-                  (an_all,     'anomalies')]:
+                  (an_all,     'anomalies'),
+                  (pending_df, 'pending')]:
     if pdf is not None and not pdf.empty:
         write_parquet_to_s3(pdf, f"{REPORT_PATH}/{name}.parquet")
         print(f'  {name}.parquet written')
@@ -858,8 +1087,8 @@ cells.append(code_cell(CELL11))
 # ── CELL 12 : CSV Report Export ───────────────────────────────────────────────
 CELL12 = r"""
 # ===========================================================================
-# PHASE 3 — CSV Report Export (no openpyxl required)
-# 5 CSVs written to S3 under REPORT_PATH/
+# PHASE 3 — CSV Report Export
+# 6 CSVs written to S3 under REPORT_PATH/
 # ===========================================================================
 
 def write_csv_to_s3(df, s3_uri):
@@ -869,23 +1098,34 @@ def write_csv_to_s3(df, s3_uri):
     df.to_csv(buf, index=False)
     buf.seek(0)
     bucket, key = parse_s3_uri(s3_uri)
-    s3_client.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
+    s3_client.put_object(
+        Bucket=bucket, Key=key, Body=buf.getvalue(),
+        ServerSideEncryption="AES256",
+    )
     print(f"  Uploaded: {s3_uri}  ({len(df)} rows)")
 
 # sort anomalies HIGH first
 _an = an_all.copy() if not an_all.empty else pd.DataFrame(columns=[
-    'ref_code', 'shi_category', 'check_name', 'severity', 'scope', 'dimension', 'detail',
+    'table_name', 'ref_code', 'shi_category', 'check_name',
+    'severity', 'scope', 'dimension', 'detail',
 ])
 if not _an.empty and 'severity' in _an.columns:
     _an['_sort'] = _an['severity'].map({'HIGH': 0, 'MEDIUM': 1}).fillna(2)
     _an = _an.sort_values(['_sort', 'ref_code', 'shi_category']).drop(columns=['_sort'])
 
+# sort pending — NOT_RUN first, then PARTIAL, then COMPLETE
+_pending = pending_df.copy() if not pending_df.empty else pd.DataFrame()
+if not _pending.empty and 'status' in _pending.columns:
+    _pending['_sort'] = _pending['status'].map({'NOT_RUN': 0, 'PARTIAL': 1, 'COMPLETE': 2}).fillna(3)
+    _pending = _pending.sort_values(['_sort', 'ref_code']).drop(columns=['_sort'])
+
 reports = {
-    'summary':        summary_df,
-    'file_registry':  fr_all,
+    'summary':         summary_df,
+    'file_registry':   fr_all,
     'yearmonth_stats': ym_all,
-    'col_stats':      cs_all,
-    'anomalies':      _an,
+    'col_stats':       cs_all,
+    'anomalies':       _an,
+    'pending':         _pending,
 }
 
 print("Writing CSV reports to S3...")
@@ -894,6 +1134,8 @@ for name, df in reports.items():
     write_csv_to_s3(df if df is not None else pd.DataFrame(), s3_path)
 
 print(f"\nAll reports written to: {REPORT_PATH}/")
+print(f"\nTo view in the Streamlit dashboard set:")
+print(f"  REPORTS_PATH = \"{REPORT_PATH}\"")
 """
 cells.append(code_cell(CELL12))
 

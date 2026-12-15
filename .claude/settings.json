@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-ChildItem -Path \"c:\\\\Users\\\\ISSUser\\\\Desktop\\\\Sachin\\\\git\\\\photo\\\\v5.4\\\\\" -Recurse | Select-Object FullName | Sort-Object FullName)",
+      "Bash(ls \"c:\\\\Users\\\\ISSUser\\\\Desktop\\\\Sachin\\\\git\\\\\" 2>&1)",
+      "Read(//c/Users/ISSUser/Desktop/Sachin/**)"
+    ]
+  }
+}

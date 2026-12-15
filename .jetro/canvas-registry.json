@@ -1,0 +1,20 @@
+[
+  {
+    "id": "research_board_mq92frwu",
+    "name": "Research Board",
+    "projectSlug": null,
+    "createdAt": "2026-06-11T05:37:21.678Z"
+  },
+  {
+    "id": "canvas_1_mq92gsct",
+    "name": "Canvas 1",
+    "projectSlug": "stock",
+    "createdAt": "2026-06-11T05:38:08.909Z"
+  },
+  {
+    "id": "canvas_1_mq92kp5p",
+    "name": "Canvas 1",
+    "projectSlug": "photo_scanner",
+    "createdAt": "2026-06-11T05:41:11.389Z"
+  }
+]
